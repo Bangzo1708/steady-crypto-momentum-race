@@ -1,6 +1,11 @@
 // Steady Crypto Momentum — live bot for predicted-crypto-race-01.
 //
 // Venue: predicted.gg paper trading (long-only spot crypto, no quotes).
+// Live findings (22 Dec 2026): taker fee is 0.1% per fill, and the venue
+// rejects any order above 10% of the symbol's last-minute traded volume
+// (or the size at the touch if larger) with HTTP 422 naming the cap qty.
+// Thin alts cap out tiny (LTC ~6.38 units), so order/position notionals
+// are capped per symbol below and a 422 cap reply is retried smaller.
 // Prices: Coinbase Exchange public candles (15m). Scoring is MPPM with
 // gamma=10 over two 12h splits, which punishes variance and negative
 // splits hard, so this bot trades small, diversified, with tight exits,
@@ -37,7 +42,26 @@ const BASE_SYMBOL_FRAC = 0.07;
 const SPLIT_LOCK_PNL = 0.0018;   // +0.18% in a split: lock it in
 const SPLIT_STOP_PNL = -0.0028;  // -0.28% in a split: flatten + pause
 const DRAWDOWN_STOP = -0.005;    // -0.5% from session peak equity
-const MIN_FILLS_TARGET = 12;
+// Fill/tag gate: >=10 fills and >=80% of accepted orders tagged with the
+// current commit8. Orders from an earlier commit (bind + first fill) sit
+// in the denominator, so aim well past the gate: >=16 fills total and
+// >=14 orders tagged with this commit before the deadline.
+const MIN_FILLS_TARGET = 16;
+const TAKER_FEE = 0.001;         // 0.1% per fill, observed live
+const MIN_ORDER_NOTIONAL = 120;  // below this a cap retry is not worth it
+const CAP_COOLDOWN_MS = 30 * 60000;
+
+// Per-symbol liquidity caps (USD): max single order / max position.
+// Majors absorb thousands; thin alts hit the venue volume cap far sooner.
+const LIQUIDITY_CAPS = {
+  "BTC-USD": { order: 8000, position: 9500 },
+  "ETH-USD": { order: 5000, position: 7000 },
+  "SOL-USD": { order: 3000, position: 4500 },
+};
+const DEFAULT_CAPS = { order: 650, position: 1300 };
+function capsFor(symbol) {
+  return LIQUIDITY_CAPS[symbol] || DEFAULT_CAPS;
+}
 
 const apiKey = (process.env.CT_API_KEY || "").trim();
 const commit8 = (process.env.RACE_COMMIT8 || "").trim().toLowerCase();
@@ -64,6 +88,7 @@ function defaultState() {
     ordersSent: 0,
     roundTrips: 0,
     plannedRoundTrip: null, // {stage:"sell", symbol, qty, boughtAt}
+    capCooldownUntil: {},   // symbol -> ISO time; entry buys paused (thin volume cap)
     lastCycle: null,
   };
 }
@@ -135,11 +160,16 @@ async function fetchJson(url, options = {}, label = url) {
       }
       if (!res.ok) {
         const msg = parsed && parsed.message ? parsed.message : text.slice(0, 200);
-        throw new Error(label + " HTTP " + res.status + ": " + msg);
+        const httpErr = new Error(label + " HTTP " + res.status + ": " + msg);
+        httpErr.status = res.status;
+        throw httpErr;
       }
       return parsed;
     } catch (err) {
       clearTimeout(timer);
+      // A 4xx (e.g. the 422 volume-cap rejection) will not heal by resending
+      // the identical request; surface it at once so the caller can resize.
+      if (err.status >= 400 && err.status < 500) throw err;
       lastErr = err;
       if (attempt < 2) await sleep(1000 * 2 ** attempt);
     }
@@ -257,36 +287,129 @@ function signal(ind, relaxed) {
 
 // ---------------------------------------------------------------- orders
 
-async function placeOrder(orderFields, why) {
-  state.seq += 1;
-  const clientOrderId = "mf1." + commit8 + "." + state.seq;
-  saveState(); // sequence is burned even if the send fails — never reuse
-  const body = { client_order_id: clientOrderId, asset_class: "crypto", time_in_force: "gtc", ...orderFields };
-  if (DRY_RUN) {
-    console.log("[dry] would send " + clientOrderId + " " + JSON.stringify(orderFields) + " (" + why + ")");
-    return { dry: true, clientOrderId };
-  }
-  const res = await venue("/v1/orders", { method: "POST", body: JSON.stringify(body) });
-  state.ordersSent += 1;
-  if (orderFields.type === "market") state.fillsCount += 1; // market orders fill; verified against order list
-  saveState();
-  const id = res && res.order ? (res.order.id || res.order.order_id || "?") : "?";
-  console.log("sent " + clientOrderId + " id=" + id + " " + JSON.stringify(orderFields) + " (" + why + ")");
-  return res;
+// The venue's 422 volume-cap message ends "... or the size shown at the
+// touch if that is more: 6.38361071 now." — the number is the cap qty.
+function parseVolumeCapQty(message) {
+  const text = String(message || "");
+  if (!/volume/i.test(text)) return null;
+  const m = text.match(/:\s*([0-9]+(?:\.[0-9]+)?)\s+now\b/i);
+  if (!m) return null;
+  const cap = Number(m[1]);
+  return Number.isFinite(cap) && cap > 0 ? cap : null;
 }
 
-async function sellQty(symbol, qty, why) {
+function qtyEstimate(fields, price) {
+  if (fields.qty != null) return Number(fields.qty) || null;
+  if (fields.notional != null && price > 0) return Number(fields.notional) / price;
+  return null;
+}
+
+function notionalEstimate(fields, price) {
+  if (fields.notional != null) return Number(fields.notional) || null;
+  if (fields.qty != null && price > 0) return Number(fields.qty) * price;
+  return null;
+}
+
+function setCapCooldown(symbol, why) {
+  if (!state.capCooldownUntil) state.capCooldownUntil = {};
+  state.capCooldownUntil[symbol] = new Date(Date.now() + CAP_COOLDOWN_MS).toISOString();
+  saveState();
+  console.log("cap cooldown " + symbol + " until " + state.capCooldownUntil[symbol] + " (" + why + ")");
+}
+
+function capCooldownActive(symbol, now) {
+  const until = state.capCooldownUntil && state.capCooldownUntil[symbol];
+  return Boolean(until && now < new Date(until));
+}
+
+// Sends one market order, tagged mf1.<commit8>.<seq> with the sequence
+// persisted before every attempt (retries included — a number is never
+// reused). On a 422 volume-cap rejection, retries up to twice at 90% of
+// the venue's stated cap qty under a fresh tag; buys switch from notional
+// to qty, sells sell only what the cap allows and report the partial so
+// the caller keeps the position meta for the remainder. A cap worth less
+// than MIN_ORDER_NOTIONAL puts the symbol on entry cooldown instead of
+// spamming doomed orders. opts.price (reference price) sizes the retry.
+async function placeOrder(orderFields, why, opts = {}) {
+  let fields = { ...orderFields };
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    state.seq += 1;
+    const clientOrderId = "mf1." + commit8 + "." + state.seq;
+    saveState(); // sequence is burned even if the send fails — never reuse
+    const body = { client_order_id: clientOrderId, asset_class: "crypto", time_in_force: "gtc", ...fields };
+    if (DRY_RUN) {
+      console.log("[dry] would send " + clientOrderId + " " + JSON.stringify(fields) + " (" + why + ")");
+      return {
+        dry: true, clientOrderId, sentFields: fields,
+        actualQtyEst: qtyEstimate(fields, opts.price),
+        actualNotionalEst: notionalEstimate(fields, opts.price),
+      };
+    }
+    try {
+      const res = await venue("/v1/orders", { method: "POST", body: JSON.stringify(body) });
+      state.ordersSent += 1;
+      if (fields.type === "market") state.fillsCount += 1; // market orders fill; verified against order list
+      saveState();
+      const id = res && res.order ? (res.order.id || res.order.order_id || "?") : "?";
+      console.log("sent " + clientOrderId + " id=" + id + " " + JSON.stringify(fields) + " (" + why + ")");
+      return {
+        ...(res && typeof res === "object" ? res : {}),
+        clientOrderId, sentFields: fields,
+        actualQtyEst: qtyEstimate(fields, opts.price),
+        actualNotionalEst: notionalEstimate(fields, opts.price),
+      };
+    } catch (err) {
+      const capQty = err.status === 422 ? parseVolumeCapQty(err.message) : null;
+      if (capQty == null) throw err;
+      const symbol = fields.symbol;
+      let retryQty = 0.9 * capQty;
+      const origQty = qtyEstimate(fields, opts.price);
+      if (origQty != null) retryQty = Math.min(retryQty, origQty * 0.98);
+      const retryNotional = opts.price > 0 ? retryQty * opts.price : null;
+      console.log(
+        "volume cap hit " + symbol + " attempt=" + (attempt + 1) +
+        " capQty=" + capQty + " retryQty=" + fmtQty(retryQty) +
+        " retryNotional~" + (retryNotional == null ? "?" : "$" + retryNotional.toFixed(2))
+      );
+      if (retryNotional != null && retryNotional < MIN_ORDER_NOTIONAL) {
+        setCapCooldown(symbol, "cap worth only ~$" + retryNotional.toFixed(2));
+        throw new Error(symbol + " volume cap too small (~$" + retryNotional.toFixed(2) + "), cooldown 30m");
+      }
+      if (attempt >= 2 || !(retryQty > 0)) {
+        setCapCooldown(symbol, "cap retries exhausted");
+        throw err;
+      }
+      fields = { symbol, side: fields.side, type: "market", qty: fmtQty(retryQty) };
+      if (!fields.qty || Number(fields.qty) <= 0) {
+        setCapCooldown(symbol, "cap qty rounds to zero");
+        throw err;
+      }
+      // loop: fresh seq/tag persisted before the retry is sent
+    }
+  }
+  throw new Error("placeOrder: unreachable");
+}
+
+// Returns {ok, soldQty, requestedQty, partial}. A cap-limited sell fills
+// only part of the position; partial=true tells the caller to keep the
+// position meta and sell the remainder next cycle.
+async function sellQty(symbol, qty, why, price) {
   const q = fmtQty(qty);
   if (!q || Number(q) <= 0) {
     console.log("skip sell " + symbol + ": qty too small (" + qty + ")");
-    return false;
+    return { ok: false, soldQty: 0, requestedQty: qty, partial: false };
   }
   try {
-    await placeOrder({ symbol, side: "sell", type: "market", qty: q }, why);
-    return true;
+    const res = await placeOrder({ symbol, side: "sell", type: "market", qty: q }, why, { price });
+    const soldQty = res.actualQtyEst != null ? res.actualQtyEst : Number(q);
+    const partial = soldQty < Number(q) * 0.999;
+    if (partial) {
+      console.log("partial sell " + symbol + ": sold " + soldQty + " of " + q + ", remainder next cycle");
+    }
+    return { ok: true, soldQty, requestedQty: Number(q), partial };
   } catch (err) {
     console.error("sell " + symbol + " failed: " + err.message);
-    return false;
+    return { ok: false, soldQty: 0, requestedQty: Number(q), partial: false };
   }
 }
 
@@ -337,10 +460,16 @@ async function cycle() {
   }
   for (const [symbol, p] of positions) {
     if (!state.positions[symbol]) {
+      // Adopt a venue position the state file does not know (e.g. opened
+      // before a restart): tranche 1, so one capped tranche-2 add is
+      // allowed later if the signal is valid.
       state.positions[symbol] = {
         entryTime: now.toISOString(), peakPrice: p.mark || p.avgEntry || 0,
         tranche: 1, avgEntry: p.avgEntry, firstEntryPrice: p.avgEntry, lastExitAttempt: null,
       };
+      console.log("adopted venue position " + symbol + " qty=" + p.qty + " avgEntry=" + p.avgEntry);
+    } else if (p.avgEntry) {
+      state.positions[symbol].avgEntry = p.avgEntry; // venue truth wins
     }
   }
 
@@ -396,8 +525,17 @@ async function cycle() {
       " upnl=" + (upnl == null ? "?" : pct(upnl)) + " tranche=" + meta.tranche);
   }
 
-  const fillUrgent = hoursLeft < 7 && state.fillsCount < MIN_FILLS_TARGET;
-  const fillDesperate = hoursLeft < 2.5 && state.fillsCount < 11;
+  // Fill/tag urgency (fillsCount tracks this commit8's filled orders):
+  // relax signals under 10h if fills <14, allow a small extra majors
+  // position under 4h if fills <13, planned round-trip under 2.5h if
+  // fills <12 — all aimed at >=16 fills / >=14 current-commit tags.
+  const fillUrgent = hoursLeft < 10 && state.fillsCount < 14;
+  const fillExtra = hoursLeft < 4 && state.fillsCount < 13;
+  const fillDesperate = hoursLeft < 2.5 && state.fillsCount < 12;
+  if (fillUrgent) {
+    console.log("fill urgency: fills=" + state.fillsCount + "/" + MIN_FILLS_TARGET +
+      " hoursLeft=" + hoursLeft.toFixed(2) + " extra=" + fillExtra + " desperate=" + fillDesperate);
+  }
   let sizeFactor = 1;
   let entriesPaused = state.pauseUntil && now < new Date(state.pauseUntil);
 
@@ -423,13 +561,20 @@ async function cycle() {
     const rt = state.plannedRoundTrip;
     const held = positions.get(rt.symbol);
     if (held) {
-      const ok = await sellQty(rt.symbol, Math.min(rt.qty, held.qty), "round-trip sell leg");
-      if (ok) {
+      const want = Math.min(rt.qty, held.qty);
+      const res = await sellQty(rt.symbol, want, "round-trip sell leg", priceOf(rt.symbol));
+      if (res.ok && !res.partial) {
         state.plannedRoundTrip = null;
-        if (Math.min(rt.qty, held.qty) >= held.qty * 0.999) {
+        if (want >= held.qty * 0.999) {
           positions.delete(rt.symbol);
           delete state.positions[rt.symbol];
         }
+      } else if (res.ok && res.partial) {
+        // Volume cap ate part of the sell: keep the round-trip open for
+        // the remainder and keep the position meta untouched.
+        rt.qty = Math.max(0, rt.qty - res.soldQty);
+        held.qty = Math.max(0, held.qty - res.soldQty);
+        console.log("round-trip sell partial: " + rt.qty + " " + rt.symbol + " left for next cycle");
       }
     } else {
       state.plannedRoundTrip = null;
@@ -448,25 +593,36 @@ async function cycle() {
     const atr = ind ? ind.atrPct : 0.006;
     const heldHours = (now - new Date(meta.entryTime)) / 3600000;
 
+    // Fee-aware exits: round-trip taker fees cost ~0.2%, so take-profit
+    // must clear max(0.65%, 1.0*ATR) and a 5h time-stop only fires when
+    // the position is clearly green (>+0.25%) or clearly red (<-0.2%) —
+    // never churn fees on a flat middle. Stop-loss unchanged.
     let reason = null;
     if (flattenReason) reason = flattenReason;
-    else if (lockProfits && upnl > 0) reason = "split profit lock " + pct(splitPnl);
-    else if (upnl >= Math.max(0.0055, 0.9 * atr)) reason = "take-profit " + pct(upnl);
+    else if (lockProfits && upnl > 0.0025) reason = "split profit lock " + pct(splitPnl);
+    else if (upnl >= Math.max(0.0065, 1.0 * atr)) reason = "take-profit " + pct(upnl);
     else if (upnl <= -Math.max(0.0045, 0.75 * atr)) reason = "stop-loss " + pct(upnl);
     else if (meta.peakPrice > entry * 1.004 && px <= meta.peakPrice * (1 - 0.0035))
       reason = "trailing stop from peak";
-    else if (heldHours >= 5 && upnl >= -0.002 && upnl <= 0.002) reason = "time stop 5h flat";
-    else if (ind && ind.ema9 < ind.ema21 && upnl < 0) reason = "trend break, red";
+    else if (heldHours >= 5 && (upnl > 0.0025 || upnl < -0.002)) reason = "time stop 5h " + pct(upnl);
+    else if (ind && ind.ema9 < ind.ema21 && upnl < -0.002) reason = "trend break, red";
 
     if (reason) {
       const lastTry = meta.lastExitAttempt ? new Date(meta.lastExitAttempt) : null;
       if (lastTry && now - lastTry < 600000 && !flattenReason) continue; // 10m cooldown
       meta.lastExitAttempt = now.toISOString();
-      const ok = await sellQty(symbol, p.qty, reason);
-      if (ok) {
+      const res = await sellQty(symbol, p.qty, reason, px);
+      if (res.ok && !res.partial) {
         positions.delete(symbol);
         delete state.positions[symbol];
         exposure -= p.qty * px;
+      } else if (res.ok && res.partial) {
+        // Cap-limited partial exit: position and meta stay, remainder is
+        // sold next cycle (clear the exit cooldown so it is not delayed).
+        p.qty = Math.max(0, p.qty - res.soldQty);
+        exposure -= res.soldQty * px;
+        meta.lastExitAttempt = null;
+        console.log("exit partial " + symbol + " (" + reason + "): " + p.qty + " left, meta kept");
       }
     }
   }
@@ -499,11 +655,19 @@ async function cycle() {
     for (const cand of ranked) {
       if (!cand.accept || cand.score < minScore) continue;
       const { symbol, ind } = cand;
+      if (capCooldownActive(symbol, now)) {
+        console.log("skip entry " + symbol + ": volume-cap cooldown until " + state.capCooldownUntil[symbol]);
+        continue;
+      }
+      const caps = capsFor(symbol);
       const target = Math.min(
         equity * BASE_SYMBOL_FRAC * clamp(0.006 / Math.max(ind.atrPct, 0.001), 0.4, 1.4) * sizeFactor,
-        equity * MAX_SYMBOL_FRAC
+        equity * MAX_SYMBOL_FRAC,
+        caps.position
       );
       const held = positions.get(symbol);
+      const heldValue = held ? held.qty * ind.price : 0;
+      const positionRoom = caps.position - heldValue;
       let notional = null, tranche = 1;
       if (!held) {
         if (positions.size >= MAX_POSITIONS || newThisCycle >= 3) continue;
@@ -516,17 +680,29 @@ async function cycle() {
         notional = target * 0.4;
         tranche = 2;
       }
-      notional = Math.min(notional, exposureCap - exposure, cash * 0.98);
-      if (notional < 800) continue;
+      // Liquidity caps bind every tranche: never send an order above the
+      // per-order cap, never grow a position past its position cap (e.g.
+      // adopted BTC ~$5,880 may add at most ~$3,620 toward the $9,500 cap).
+      // Whatever does not fit waits for a later cycle/tranche.
+      notional = Math.min(notional, caps.order, positionRoom, exposureCap - exposure, cash * 0.98);
+      const minNotional = caps.order <= DEFAULT_CAPS.order ? MIN_ORDER_NOTIONAL : 400;
+      if (notional < minNotional) {
+        console.log("skip entry " + symbol + ": notional $" + notional.toFixed(2) +
+          " below min $" + minNotional + " (orderCap=$" + caps.order + " positionRoom=$" + positionRoom.toFixed(2) + ")");
+        continue;
+      }
       try {
-        await placeOrder(
+        const res = await placeOrder(
           { symbol, side: "buy", type: "market", notional: fmtNotional(notional) },
-          cand.path + " tranche" + tranche + " score=" + cand.score.toFixed(2)
+          cand.path + " tranche" + tranche + " score=" + cand.score.toFixed(2) +
+            " caps order<=$" + caps.order + " pos<=$" + caps.position,
+          { price: ind.price }
         );
-        exposure += notional;
-        cash -= notional;
+        const sentNotional = res.actualNotionalEst != null ? res.actualNotionalEst : notional;
+        exposure += sentNotional;
+        cash -= sentNotional;
         if (!held) newThisCycle += 1;
-        const qtyEst = notional / ind.price;
+        const qtyEst = res.actualQtyEst != null ? res.actualQtyEst : sentNotional / ind.price;
         if (!held) {
           positions.set(symbol, { qty: qtyEst, mark: ind.price, avgEntry: ind.price });
           state.positions[symbol] = {
@@ -543,46 +719,71 @@ async function cycle() {
       }
     }
 
-    // Fill-count safety net: small extra majors position when time is short.
-    if (fillUrgent && positions.size < MAX_POSITIONS && exposure < exposureCap - 1500) {
+    // Fill-count safety net: under 4h with fills <13, one small extra
+    // majors buy (new position or a capped add to a held major) — majors
+    // are the only symbols whose volume cap reliably absorbs it.
+    if (fillExtra && exposure < exposureCap - 400) {
       for (const symbol of ["BTC-USD", "ETH-USD"]) {
         const ind = inds.get(symbol);
-        if (ind && !positions.has(symbol) && ind.rsi < 45) {
-          try {
-            await placeOrder(
-              { symbol, side: "buy", type: "market", notional: "1500.00" },
-              "fill urgency extra, fills=" + state.fillsCount
-            );
-            positions.set(symbol, { qty: 1500 / ind.price, mark: ind.price, avgEntry: ind.price });
+        if (!ind || ind.rsi >= 48 || capCooldownActive(symbol, now)) continue;
+        const held = positions.get(symbol);
+        if (!held && positions.size >= MAX_POSITIONS) continue;
+        const caps = capsFor(symbol);
+        const heldValue = held ? held.qty * ind.price : 0;
+        const notional = Math.min(1500, caps.order, caps.position - heldValue, exposureCap - exposure, cash * 0.98);
+        if (notional < 400) continue;
+        try {
+          const res = await placeOrder(
+            { symbol, side: "buy", type: "market", notional: fmtNotional(notional) },
+            "fill urgency extra, fills=" + state.fillsCount,
+            { price: ind.price }
+          );
+          const sentNotional = res.actualNotionalEst != null ? res.actualNotionalEst : notional;
+          const qtyEst = res.actualQtyEst != null ? res.actualQtyEst : sentNotional / ind.price;
+          if (held) {
+            held.qty += qtyEst;
+          } else {
+            positions.set(symbol, { qty: qtyEst, mark: ind.price, avgEntry: ind.price });
             state.positions[symbol] = {
               entryTime: now.toISOString(), peakPrice: ind.price, tranche: 1,
               avgEntry: ind.price, firstEntryPrice: ind.price, lastExitAttempt: null,
             };
-            exposure += 1500;
-          } catch (err) {
-            console.error("fill-urgency buy failed: " + err.message);
           }
-          break;
+          exposure += sentNotional;
+          cash -= sentNotional;
+        } catch (err) {
+          console.error("fill-urgency buy failed: " + err.message);
         }
+        break;
       }
     }
 
-    // Last resort: planned tiny round-trip purely to reach the fill gate.
+    // Last resort: planned tiny round-trip purely to reach the fill gate
+    // (under 2.5h, fills <12). Sized inside the majors' liquidity caps and
+    // the remaining position room; falls back BTC -> ETH on cooldown/cap.
     if (fillDesperate && !state.plannedRoundTrip && state.roundTrips < 3) {
-      const ind = inds.get("BTC-USD");
-      if (ind) {
+      for (const symbol of ["BTC-USD", "ETH-USD"]) {
+        const ind = inds.get(symbol);
+        if (!ind || capCooldownActive(symbol, now)) continue;
+        const caps = capsFor(symbol);
+        const held = positions.get(symbol);
+        const heldValue = held ? held.qty * ind.price : 0;
+        const notional = Math.min(1200, caps.order, caps.position - heldValue, cash * 0.98);
+        if (notional < 300) continue;
         try {
-          await placeOrder(
-            { symbol: "BTC-USD", side: "buy", type: "market", notional: "1200.00" },
-            "planned round-trip buy leg, fills=" + state.fillsCount
+          const res = await placeOrder(
+            { symbol, side: "buy", type: "market", notional: fmtNotional(notional) },
+            "planned round-trip buy leg, fills=" + state.fillsCount,
+            { price: ind.price }
           );
           state.roundTrips += 1;
           state.plannedRoundTrip = {
-            stage: "sell", symbol: "BTC-USD", qty: 1200 / ind.price,
+            stage: "sell", symbol,
+            qty: res.actualQtyEst != null ? res.actualQtyEst : notional / ind.price,
             boughtAt: now.toISOString(),
           };
-          if (!state.positions["BTC-USD"]) {
-            state.positions["BTC-USD"] = {
+          if (!state.positions[symbol]) {
+            state.positions[symbol] = {
               entryTime: now.toISOString(), peakPrice: ind.price, tranche: 2,
               avgEntry: ind.price, firstEntryPrice: ind.price, lastExitAttempt: null,
             };
@@ -590,6 +791,7 @@ async function cycle() {
         } catch (err) {
           console.error("round-trip buy failed: " + err.message);
         }
+        break;
       }
     }
   }
